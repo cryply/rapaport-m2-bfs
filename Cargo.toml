@@ -1,0 +1,9 @@
+[package]
+name = "m2disk"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Boris Ivanov <boris@borisivanov.com>"]
+
+[profile.release]
+opt-level = 3
