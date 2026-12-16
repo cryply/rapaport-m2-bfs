@@ -82,10 +82,30 @@ left there when the run ends):
 
     target/release/m2disk dump <n> <r> <dir> <d>
 
+### Options
+
+    target/release/m2disk <n> <r> <dir> <threads> [root=head] [free=<letters>]
+
+`root=head` starts from the root with the repeats packed at the left end
+(`000123...`) instead of the right end (`0123...ccc`). The graph is the same,
+only the start vertex changes. In this mode states are printed with the
+repeated tile as `0` and the distinct tiles as `1..k`; pass `root=head` to
+`dump` as well to get the same notation.
+
+`free=` takes letters out of `S`, `I`, `K` and makes those moves cost 0, the
+others still cost 1. For example `free=I` counts only S and K, and `free=IK`
+counts only S. The layers are then the distance classes of the weighted metric:
+each layer is first built from the paid moves and then closed under the free
+moves. At least one move must keep cost 1.
+
+Both options were checked against a plain in-memory search on 140 small
+configurations (10 sizes, both roots, every choice of free moves).
+
 ## Files in the working directory
 
     <dir>/layers.log        one line per finished layer: d count bytes seconds
     <dir>/L0042/c000017.bin chunk 17 of layer 42 (absent when empty)
+    <dir>/tmpA, <dir>/tmpB  scratch for the closure under free moves
 
 A chunk file starts with a tag byte: 0 for a raw bitmap, 1 for LEB128 coded
 gaps between consecutive members (the first gap is counted from -1). The

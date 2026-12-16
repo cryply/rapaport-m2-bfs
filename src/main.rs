@@ -9,8 +9,12 @@
 // layer d, minus the same chunk in layers d and d-1. Only three layers are
 // kept on disk. The run can be resumed after an interruption.
 //
-// usage: m2disk <n> <r> <dir> <threads>
-//        m2disk dump <n> <r> <dir> <d>
+// usage: m2disk <n> <r> <dir> <threads> [root=head] [free=<letters of S,I,K>]
+//        m2disk dump <n> <r> <dir> <d> [root=head]
+//
+// root=head puts the repeats at the left end of the root instead of the right end.
+// free=I (for example) makes I cost 0; the layers are then the distance classes of the
+// weighted metric, and every layer is closed under the free generators.
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -252,18 +256,27 @@ fn write_chunk(path: &Path, bm: &[u64], count: u64, kfact: u64) -> u64 {
     out.len() as u64
 }
 
-fn build_chunk(sp: &Space, root: &Path, d: usize, dst: usize, bm: &mut [u64]) -> (u64, u64) {
+fn clear(bm: &mut [u64]) {
     for w in bm.iter_mut() {
         *w = 0;
     }
+}
+
+fn dir_chunk(dir: &Path, chunk: usize) -> PathBuf {
+    dir.join(format!("c{:06}.bin", chunk))
+}
+
+// ORs into bm the images, under the listed generators, of the chunks of `dir`
+// that map onto chunk dst. Returns true if any source chunk existed.
+fn or_images(sp: &Space, dir: &Path, gens: &[usize], dst: usize, bm: &mut [u64]) -> bool {
     let dst_mask = sp.mask_of(dst);
     let mut seq = vec![0u8; sp.k];
     let mut img = vec![0u8; sp.k];
     let mut any = false;
-    for g in 0..3 {
+    for &g in gens {
         let src = sp.chunk_of(sp.map_mask(dst_mask, g));
         let sigma = sp.sigma(dst_mask, g);
-        let hit = for_each_member(&chunk_path(root, d, src), |p| {
+        let hit = for_each_member(&dir_chunk(dir, src), |p| {
             sp.unrank(p, &mut seq);
             for j in 0..sp.k {
                 img[j] = seq[sigma[j] as usize];
@@ -273,23 +286,87 @@ fn build_chunk(sp: &Space, root: &Path, d: usize, dst: usize, bm: &mut [u64]) ->
         });
         any |= hit;
     }
-    if !any {
-        return (0, 0);
-    }
-    for_each_member(&chunk_path(root, d, dst), |p| {
+    any
+}
+
+fn or_chunk(dir: &Path, dst: usize, bm: &mut [u64]) -> bool {
+    for_each_member(&dir_chunk(dir, dst), |p| {
+        bm[(p / 64) as usize] |= 1u64 << (p % 64);
+    })
+}
+
+fn andnot_chunk(dir: &Path, dst: usize, bm: &mut [u64]) {
+    for_each_member(&dir_chunk(dir, dst), |p| {
         bm[(p / 64) as usize] &= !(1u64 << (p % 64));
     });
-    if d > 0 {
-        for_each_member(&chunk_path(root, d - 1, dst), |p| {
-            bm[(p / 64) as usize] &= !(1u64 << (p % 64));
-        });
-    }
+}
+
+fn store(sp: &Space, dir: &Path, dst: usize, bm: &[u64]) -> (u64, u64) {
     let count: u64 = bm.iter().map(|w| w.count_ones() as u64).sum();
     if count == 0 {
         return (0, 0);
     }
-    let bytes = write_chunk(&chunk_path(root, d + 1, dst), bm, count, sp.kfact);
+    let bytes = write_chunk(&dir_chunk(dir, dst), bm, count, sp.kfact);
     (count, bytes)
+}
+
+// Runs f(dst, bitmap) for every chunk on `threads` threads and sums the results.
+fn for_chunks<F>(sp: &Space, threads: usize, f: F) -> (u64, u64)
+where
+    F: Fn(usize, &mut [u64]) -> (u64, u64) + Sync,
+{
+    let nchunks = sp.chunks();
+    let words = ((sp.kfact + 63) / 64) as usize;
+    let cursor = AtomicUsize::new(0);
+    let count = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    thread::scope(|s| {
+        for _ in 0..threads {
+            let (cursor, count, bytes, f) = (&cursor, &count, &bytes, &f);
+            s.spawn(move || {
+                let mut bm = vec![0u64; words];
+                loop {
+                    let dst = cursor.fetch_add(1, Ordering::Relaxed);
+                    if dst >= nchunks {
+                        break;
+                    }
+                    let (c, b) = f(dst, &mut bm);
+                    count.fetch_add(c, Ordering::Relaxed);
+                    bytes.fetch_add(b, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    (count.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed))
+}
+
+fn fresh_dir(dir: &Path) {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+}
+
+// Closes the set stored in dir `a` under the free (cost 0) generators. Uses
+// `a` and `b` as scratch and returns the directory that holds the closed set.
+fn close_free(sp: &Space, threads: usize, free: &[usize], a: &Path, b: &Path, mut size: u64) -> PathBuf {
+    let (mut from, mut to) = (a.to_path_buf(), b.to_path_buf());
+    loop {
+        fresh_dir(&to);
+        let (c, _) = for_chunks(sp, threads, |dst, bm| {
+            clear(bm);
+            let own = or_chunk(&from, dst, bm);
+            let img = or_images(sp, &from, free, dst, bm);
+            if !own && !img {
+                return (0, 0);
+            }
+            store(sp, &to, dst, bm)
+        });
+        std::mem::swap(&mut from, &mut to);
+        // One involution: a single round is the closure. Otherwise repeat until stable.
+        if free.len() == 1 || c == size {
+            return from;
+        }
+        size = c;
+    }
 }
 
 fn label_char(x: u8) -> char {
@@ -300,7 +377,7 @@ fn label_char(x: u8) -> char {
     }
 }
 
-fn state_string(sp: &Space, chunk: usize, p: u64) -> String {
+fn state_string(sp: &Space, chunk: usize, p: u64, head: bool) -> String {
     let mask = sp.mask_of(chunk);
     let mut seq = vec![0u8; sp.k];
     sp.unrank(p, &mut seq);
@@ -308,9 +385,9 @@ fn state_string(sp: &Space, chunk: usize, p: u64) -> String {
     let mut j = 0;
     for pos in 0..sp.n {
         if mask & (1 << pos) != 0 {
-            s.push(label_char(sp.k as u8));
+            s.push(label_char(if head { 0 } else { sp.k as u8 }));
         } else {
-            s.push(label_char(seq[j]));
+            s.push(label_char(seq[j] + if head { 1 } else { 0 }));
             j += 1;
         }
     }
@@ -320,9 +397,11 @@ fn state_string(sp: &Space, chunk: usize, p: u64) -> String {
 fn main() {
     let a: Vec<String> = env::args().collect();
     if a.len() < 5 || (a[1] == "dump" && a.len() < 6) {
-        eprintln!("usage: m2disk <n> <r> <dir> <threads> | m2disk dump <n> <r> <dir> <d>");
+        eprintln!("usage: m2disk <n> <r> <dir> <threads> [root=head] [free=<letters of S,I,K>]");
+        eprintln!("       m2disk dump <n> <r> <dir> <d> [root=head]");
         std::process::exit(2);
     }
+    let head = a.iter().any(|x| x == "root=head");
     if a[1] == "dump" {
         // m2disk dump <n> <r> <dir> <d>: print every state of layer d.
         let n: usize = a[2].parse().unwrap();
@@ -334,7 +413,7 @@ fn main() {
         let mut w = std::io::BufWriter::new(out.lock());
         for chunk in 0..sp.chunks() {
             for_each_member(&chunk_path(&root, d, chunk), |p| {
-                writeln!(w, "{}", state_string(&sp, chunk, p)).unwrap();
+                writeln!(w, "{}", state_string(&sp, chunk, p, head)).unwrap();
             });
         }
         return;
@@ -343,12 +422,33 @@ fn main() {
     let r: usize = a[2].parse().unwrap();
     let root = PathBuf::from(&a[3]);
     let threads: usize = a[4].parse().unwrap();
+    // Generators 0, 1, 2 are S, I, K. A free generator costs 0, the others cost 1.
+    let mut free: Vec<usize> = Vec::new();
+    for x in &a[5..] {
+        if let Some(letters) = x.strip_prefix("free=") {
+            for ch in letters.chars() {
+                let g = "SIK".find(ch).expect("free= takes letters S, I, K");
+                if !free.contains(&g) {
+                    free.push(g);
+                }
+            }
+        } else if x != "root=head" {
+            eprintln!("unknown option {}", x);
+            std::process::exit(2);
+        }
+    }
+    let paid: Vec<usize> = (0..3).filter(|g| !free.contains(g)).collect();
+    if paid.is_empty() {
+        eprintln!("at least one generator must have cost 1");
+        std::process::exit(2);
+    }
     let sp = Space::new(n, r);
     let nchunks = sp.chunks();
     let total = nchunks as u64 * sp.kfact;
     let words = ((sp.kfact + 63) / 64) as usize;
     fs::create_dir_all(&root).unwrap();
     let log_path = root.join("layers.log");
+    let (tmp_a, tmp_b) = (root.join("tmpA"), root.join("tmpB"));
 
     // Resume: every completed layer has one line "d count bytes secs".
     let mut layers: Vec<u64> = Vec::new();
@@ -361,18 +461,45 @@ fn main() {
         }
     }
     if layers.is_empty() {
+        // Root: sorted distinct labels, repeats packed at the right end (default) or at the left end.
         let mut arr_mask = 0u32;
-        for pos in sp.k..n {
-            arr_mask |= 1 << pos;
+        if head {
+            for pos in 0..r {
+                arr_mask |= 1 << pos;
+            }
+        } else {
+            for pos in sp.k..n {
+                arr_mask |= 1 << pos;
+            }
         }
         let c0 = sp.chunk_of(arr_mask);
-        let _ = fs::remove_dir_all(layer_dir(&root, 0));
-        fs::create_dir_all(layer_dir(&root, 0)).unwrap();
+        let l0 = layer_dir(&root, 0);
         let mut bm = vec![0u64; words];
         bm[0] = 1;
-        let bytes = write_chunk(&chunk_path(&root, 0, c0), &bm, 1, sp.kfact);
-        fs::write(&log_path, format!("0 1 {} 0.0\n", bytes)).unwrap();
-        layers.push(1);
+        let (count, bytes);
+        if free.is_empty() {
+            fresh_dir(&l0);
+            bytes = write_chunk(&chunk_path(&root, 0, c0), &bm, 1, sp.kfact);
+            count = 1;
+        } else {
+            // Layer 0 is everything reachable from the root by free moves.
+            fresh_dir(&tmp_a);
+            write_chunk(&dir_chunk(&tmp_a, c0), &bm, 1, sp.kfact);
+            let closed = close_free(&sp, threads, &free, &tmp_a, &tmp_b, 1);
+            let _ = fs::remove_dir_all(&l0);
+            fs::rename(&closed, &l0).unwrap();
+            let r0 = for_chunks(&sp, threads, |dst, bm| {
+                clear(bm);
+                if !or_chunk(&l0, dst, bm) {
+                    return (0, 0);
+                }
+                (bm.iter().map(|w| w.count_ones() as u64).sum(), fs::metadata(dir_chunk(&l0, dst)).map(|m| m.len()).unwrap_or(0))
+            });
+            count = r0.0;
+            bytes = r0.1;
+        }
+        fs::write(&log_path, format!("0 {} {} 0.0\n", count, bytes)).unwrap();
+        layers.push(count);
     } else {
         println!("resuming after layer {}", layers.len() - 1);
     }
@@ -380,37 +507,59 @@ fn main() {
     let start = Instant::now();
     loop {
         let d = layers.len() - 1;
+        let cur_dir = layer_dir(&root, d);
+        let prev_dir = if d > 0 { Some(layer_dir(&root, d - 1)) } else { None };
         let next_dir = layer_dir(&root, d + 1);
-        let _ = fs::remove_dir_all(&next_dir);
-        fs::create_dir_all(&next_dir).unwrap();
+        fresh_dir(&next_dir);
         let t0 = Instant::now();
-        let cursor = AtomicUsize::new(0);
-        let count = AtomicU64::new(0);
-        let bytes = AtomicU64::new(0);
-        thread::scope(|s| {
-            for _ in 0..threads {
-                let (sp, root, cursor, count, bytes) = (&sp, &root, &cursor, &count, &bytes);
-                s.spawn(move || {
-                    let mut bm = vec![0u64; words];
-                    loop {
-                        let dst = cursor.fetch_add(1, Ordering::Relaxed);
-                        if dst >= nchunks {
-                            break;
-                        }
-                        let (c, b) = build_chunk(sp, root, d, dst, &mut bm);
-                        count.fetch_add(c, Ordering::Relaxed);
-                        bytes.fetch_add(b, Ordering::Relaxed);
-                    }
-                });
-            }
-        });
-        let cnt = count.load(Ordering::Relaxed);
+        let (cnt, bytes);
+        if free.is_empty() {
+            let res = for_chunks(&sp, threads, |dst, bm| {
+                clear(bm);
+                if !or_images(&sp, &cur_dir, &paid, dst, bm) {
+                    return (0, 0);
+                }
+                andnot_chunk(&cur_dir, dst, bm);
+                if let Some(p) = &prev_dir {
+                    andnot_chunk(p, dst, bm);
+                }
+                store(&sp, &next_dir, dst, bm)
+            });
+            cnt = res.0;
+            bytes = res.1;
+        } else {
+            // Paid images first, then the closure under the free generators, then the subtraction.
+            fresh_dir(&tmp_a);
+            let (raw, _) = for_chunks(&sp, threads, |dst, bm| {
+                clear(bm);
+                if !or_images(&sp, &cur_dir, &paid, dst, bm) {
+                    return (0, 0);
+                }
+                store(&sp, &tmp_a, dst, bm)
+            });
+            let closed = close_free(&sp, threads, &free, &tmp_a, &tmp_b, raw);
+            let res = for_chunks(&sp, threads, |dst, bm| {
+                clear(bm);
+                if !or_chunk(&closed, dst, bm) {
+                    return (0, 0);
+                }
+                andnot_chunk(&cur_dir, dst, bm);
+                if let Some(p) = &prev_dir {
+                    andnot_chunk(p, dst, bm);
+                }
+                store(&sp, &next_dir, dst, bm)
+            });
+            cnt = res.0;
+            bytes = res.1;
+            let _ = fs::remove_dir_all(&tmp_a);
+            let _ = fs::remove_dir_all(&tmp_b);
+        }
         if cnt == 0 {
             let _ = fs::remove_dir_all(&next_dir);
             break;
         }
         let mut log = fs::OpenOptions::new().append(true).open(&log_path).unwrap();
-        writeln!(log, "{} {} {} {:.1}", d + 1, cnt, bytes.load(Ordering::Relaxed), t0.elapsed().as_secs_f64()).unwrap();
+        writeln!(log, "{} {} {} {:.1}", d + 1, cnt, bytes, t0.elapsed().as_secs_f64()).unwrap();
         drop(log);
         layers.push(cnt);
         if d >= 1 {
@@ -428,7 +577,7 @@ fn main() {
     for chunk in 0..nchunks {
         for_each_member(&chunk_path(&root, ecc, chunk), |p| {
             if shown < 40 {
-                println!("farthest {}", state_string(&sp, chunk, p));
+                println!("farthest {}", state_string(&sp, chunk, p, head));
                 shown += 1;
             }
         });
